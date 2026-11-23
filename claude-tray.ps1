@@ -8,7 +8,7 @@ Add-Type -Namespace Win -Name Api -MemberDefinition '[DllImport("user32.dll")] p
 
 $claude = Join-Path $env:USERPROFILE '.claude'
 $usageEvery = 120   # secondes entre deux appels réseau (le point d'accès limite les appels trop fréquents)
-$script:usage = $null; $script:usageErr = $null; $script:plan = ''; $script:lastFetch = [datetime]::MinValue
+$script:usage = $null; $script:usageErr = $null; $script:plan = ''; $script:lastFetch = [datetime]::MinValue; $script:lastRenew = [datetime]::MinValue
 
 $win = [System.Windows.Markup.XamlReader]::Parse(@'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
@@ -174,7 +174,7 @@ $ui = @{}; foreach ($n in 'PlanBadge', 'Plan', 'Quotas', 'Err', 'TasksLabel', 'T
 
 function Update-Usage {
     # ponytail: point d'accès non documenté (celui derrière /usage) ; s'il change, revoir cette fonction et Get-Limits.
-    # ponytail: on ne renouvelle pas le jeton nous-mêmes (ça casserait les sessions ouvertes) ; Claude Code le fait dès qu'il tourne.
+    # ponytail: on ne renouvelle pas le jeton nous-mêmes (ça casserait les sessions ouvertes) ; on laisse Claude Code le faire (voir le catch).
     # ponytail: appel synchrone sur le fil de l'interface (gel bref toutes les 2 min) ; passer par un runspace si ça gêne.
     $script:lastFetch = Get-Date
     try {
@@ -184,7 +184,17 @@ function Update-Usage {
             -Headers @{ Authorization = "Bearer $($cred.accessToken)"; 'anthropic-beta' = 'oauth-2025-04-20' }
         $script:usageErr = $null
     } catch {
-        $script:usageErr = if ("$_" -match '401') { 'jeton expiré : ouvrez Claude Code' } else { $_.Exception.Message }
+        if ("$_" -notmatch '401') { $script:usageErr = $_.Exception.Message; return }
+        # Jeton expiré et aucune session pour le renouveler : un « claude -p » minimal le fait (coût : quelques jetons Haiku).
+        # ponytail: une tentative par 10 min au plus, pour ne pas relancer en boucle si le compte est déconnecté.
+        $script:usageErr = 'jeton expiré : ouvrez Claude Code'
+        if (((Get-Date) - $script:lastRenew).TotalMinutes -lt 10) { return }
+        $script:lastRenew = Get-Date
+        try {
+            Start-Process claude '-p ok --model haiku' -WindowStyle Hidden -WorkingDirectory $env:TEMP
+            $script:usageErr = 'jeton expiré : renouvellement en cours'
+            $script:lastFetch = (Get-Date).AddSeconds(30 - $usageEvery)   # nouvel essai dans 30 s
+        } catch {}   # claude introuvable : on garde le message « ouvrez Claude Code »
     }
 }
 
