@@ -1,4 +1,4 @@
-# Claude dans la zone de notification : % de la limite 5 h sur l'icône,
+# Claude dans la zone de notification : % de la limite 5 h sur l'icône (ou de la limite la plus entamée s'il n'y en a pas),
 # clic gauche = panneau (quotas généraux, quotas par modèle, tâches en cours).
 # Lancer avec PowerShell 7 (pwsh -STA). -Check fichier.png : rend le panneau avec des quotas d'exemple, sans réseau ni icône.
 param([string]$Check)
@@ -7,8 +7,22 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
 Add-Type -Namespace Win -Name Api -MemberDefinition '[DllImport("user32.dll")] public static extern bool DestroyIcon(IntPtr h);'
 
 $claude = Join-Path $env:USERPROFILE '.claude'
-$usageEvery = 120   # secondes entre deux appels réseau (le point d'accès limite les appels trop fréquents)
-$script:usage = $null; $script:usageErr = $null; $script:plan = ''; $script:lastFetch = [datetime]::MinValue; $script:lastRenew = [datetime]::MinValue
+$usageEvery = 300   # secondes entre deux appels réseau. À 120 s le serveur répondait souvent 429 (journal du 26/11/2026) ; à ajuster d'après le journal.
+$script:usage = $null; $script:usageErr = $null; $script:usageAt = $null; $script:plan = ''; $script:nextFetch = [datetime]::MinValue; $script:renewedFor = $null
+$script:wait429 = 0; $script:tokenExp = $null; $script:tickErr = ''
+
+# Journal : une ligne par événement (démarrage, chaque appel des quotas et son résultat, état du jeton, renouvellements).
+# C'est la première chose à lire quand quelque chose cloche. Le jeton lui-même n'y est jamais écrit.
+$logFile = Join-Path $PSScriptRoot 'claude-tray.log'
+function Write-Log($msg) {
+    try {
+        if ((Get-Item $logFile -ErrorAction Ignore).Length -gt 1MB) { Set-Content $logFile (Get-Content $logFile -Tail 3000) }   # garde les derniers jours
+        Add-Content $logFile "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') $msg"
+    } catch {}   # un journal inaccessible ne doit pas arrêter l'icône
+}
+
+# Attente après un 429 : au moins 5 min, doublée à chaque 429 consécutif jusqu'à 30 min, ou plus si le serveur le demande (Retry-After).
+function Get-Wait429($prev, $retryAfter) { [math]::Max([int]$retryAfter, [math]::Min(1800, [math]::Max(2 * $prev, 300))) }
 
 $win = [System.Windows.Markup.XamlReader]::Parse(@'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
@@ -172,30 +186,67 @@ $win = [System.Windows.Markup.XamlReader]::Parse(@'
 '@)
 $ui = @{}; foreach ($n in 'PlanBadge', 'Plan', 'Quotas', 'Err', 'TasksLabel', 'Tasks', 'Empty', 'Stamp', 'Refresh', 'Quit') { $ui[$n] = $win.FindName($n) }
 
+# Le jeton est celui de Claude Code en terminal / VS Code : il dure 8 h et n'est renouvelé que quand on s'en sert
+# (l'application de bureau a sa propre connexion et n'y touche pas). Renvoie le problème à afficher, ou $null si utilisable.
+function Get-TokenProblem($cred) {
+    if (-not $cred.accessToken) { return 'connexion absente : lancez « claude auth login » dans un terminal' }
+    $exp = [DateTimeOffset]::FromUnixTimeMilliseconds([long]$cred.expiresAt).LocalDateTime
+    if ($exp -lt (Get-Date)) { "jeton expiré depuis $($exp.ToString('ddd HH:mm')) : utilisez Claude Code (terminal ou VS Code) pour le renouveler" }
+}
+
 function Update-Usage {
     # ponytail: point d'accès non documenté (celui derrière /usage) ; s'il change, revoir cette fonction et Get-Limits.
-    # ponytail: on ne renouvelle pas le jeton nous-mêmes (ça casserait les sessions ouvertes) ; on laisse Claude Code le faire (voir le catch).
-    # ponytail: appel synchrone sur le fil de l'interface (gel bref toutes les 2 min) ; passer par un runspace si ça gêne.
-    $script:lastFetch = Get-Date
+    # ponytail: on ne renouvelle pas le jeton nous-mêmes (ça casserait les sessions ouvertes) ; on laisse Claude Code le faire (plus bas).
+    # ponytail: appel synchrone sur le fil de l'interface (gel bref toutes les 5 min) ; passer par un runspace si ça gêne.
+    $script:nextFetch = (Get-Date).AddSeconds($usageEvery)
     try {
         $cred = (Get-Content "$claude\.credentials.json" -Raw | ConvertFrom-Json).claudeAiOauth
         $script:plan = "$($cred.subscriptionType)"
-        $script:usage = Invoke-RestMethod 'https://api.anthropic.com/api/oauth/usage' -TimeoutSec 10 `
-            -Headers @{ Authorization = "Bearer $($cred.accessToken)"; 'anthropic-beta' = 'oauth-2025-04-20' }
-        $script:usageErr = $null
+        if ($cred.expiresAt -ne $script:tokenExp) {   # nouveau jeton (ou premier passage) : c'est la trace d'un renouvellement réussi
+            $script:tokenExp = $cred.expiresAt
+            Write-Log "jeton : $(if ($cred.accessToken) { 'présent' } else { 'ABSENT' }), expire le $([DateTimeOffset]::FromUnixTimeMilliseconds([long]$cred.expiresAt).LocalDateTime.ToString('dd/MM/yy HH:mm'))"
+        }
+        $problem = Get-TokenProblem $cred
+        if (-not $problem) {   # jeton vide ou expiré : pas d'appel (il serait refusé), on garde les derniers quotas affichés
+            $script:usage = Invoke-RestMethod 'https://api.anthropic.com/api/oauth/usage' -TimeoutSec 10 `
+                -Headers @{ Authorization = "Bearer $($cred.accessToken)"; 'anthropic-beta' = 'oauth-2025-04-20' }
+            $script:usageErr = $null; $script:usageAt = Get-Date; $script:wait429 = 0
+            $rows = (Get-Limits | ForEach-Object { "$($_.Kind)=$($_.Pct)%" }) -join ' '
+            Write-Log "quotas reçus : $rows"
+            $kinds = $rows -replace '=\d+%'   # liste des lignes : quand elle change (et au démarrage), on garde la réponse brute pour comprendre
+            if ($kinds -ne $script:kinds) { $script:kinds = $kinds; Write-Log "réponse brute : $((ConvertTo-Json $script:usage -Depth 6 -Compress) -replace '^(.{3000}).*', '$1')" }
+            return
+        }
     } catch {
-        if ("$_" -notmatch '401') { $script:usageErr = $_.Exception.Message; return }
-        # Jeton expiré et aucune session pour le renouveler : un « claude -p » minimal le fait (coût : quelques jetons Haiku).
-        # ponytail: une tentative par 10 min au plus, pour ne pas relancer en boucle si le compte est déconnecté.
-        $script:usageErr = 'jeton expiré : ouvrez Claude Code'
-        if (((Get-Date) - $script:lastRenew).TotalMinutes -lt 10) { return }
-        $script:lastRenew = Get-Date
-        try {
-            Start-Process claude '-p ok --model haiku' -WindowStyle Hidden -WorkingDirectory $env:TEMP
-            $script:usageErr = 'jeton expiré : renouvellement en cours'
-            $script:lastFetch = (Get-Date).AddSeconds(30 - $usageEvery)   # nouvel essai dans 30 s
-        } catch {}   # claude introuvable : on garde le message « ouvrez Claude Code »
+        $r = $_.Exception.Response; $code = [int]$r.StatusCode   # 0 : pas de réponse (réseau coupé, délai dépassé, fichier illisible)
+        $hdr = ($r.Headers | Where-Object Key -match 'retry-after|ratelimit|request-id' | ForEach-Object { "$($_.Key)=$($_.Value -join ',')" }) -join ' '
+        Write-Log "échec quotas : HTTP $code · $($_.Exception.Message) · $hdr · $("$($_.ErrorDetails.Message)" -replace '\s+', ' ' -replace '^(.{300}).*', '$1')"
+        if ($code -eq 429) {   # trop d'appels : on espace au lieu d'insister, et on garde les derniers quotas affichés
+            $ra = $r.Headers.RetryAfter
+            $asked = if ($ra.Delta) { $ra.Delta.TotalSeconds } elseif ($ra.Date) { ($ra.Date - [DateTimeOffset]::Now).TotalSeconds } else { 0 }
+            $script:wait429 = Get-Wait429 $script:wait429 $asked
+            $script:nextFetch = (Get-Date).AddSeconds($script:wait429)
+            $script:usageErr = "trop d'appels (429) : nouvel essai à $($script:nextFetch.ToString('HH:mm'))"
+            return
+        }
+        if ($code -ne 401) { $script:usageErr = $_.Exception.Message; return }
+        $problem = 'jeton refusé (401) : lancez « claude auth login » dans un terminal'
     }
+    if ($problem -ne $script:usageErr) { Write-Log "jeton : $problem" }   # une ligne par changement, pas une toutes les 2 min
+    $script:usageErr = $problem
+
+    # Jeton présent mais expiré ou refusé, et aucune session pour le renouveler : un « claude -p » minimal le fait
+    # (coût : quelques jetons Haiku). Une seule tentative par jeton : si elle échoue, la relancer n'y changera rien,
+    # et le message ci-dessus dit quoi faire. Ne pas utiliser « claude auth status » pour ça : le 26/11/2026,
+    # lancé sur un jeton expiré, il a laissé la connexion enregistrée vide.
+    if (-not $cred.accessToken -or $script:renewedFor -eq $cred.expiresAt) { return }
+    $script:renewedFor = $cred.expiresAt
+    try {
+        Start-Process claude '-p ok --model haiku' -WindowStyle Hidden -WorkingDirectory $env:TEMP
+        Write-Log 'renouvellement : « claude -p ok --model haiku » lancé (réussi si une ligne « jeton : présent » suit)'
+        $script:usageErr = 'jeton expiré : renouvellement en cours'
+        $script:nextFetch = (Get-Date).AddSeconds(30)   # nouvel essai dans 30 s
+    } catch { Write-Log "renouvellement impossible : $_" }   # claude introuvable : on garde le message
 }
 
 function Format-Reset($at) {
@@ -254,7 +305,14 @@ function Get-Sessions {
     $rows | Sort-Object Busy -Descending
 }
 
-# Logo : disque noir, anneau-jauge rouge = quota 5 h consommé, losange central = niveau d'alerte
+# Limite montrée par l'icône : le quota 5 h quand le serveur l'envoie, sinon la limite la plus entamée
+# (le 26/11/2026 le serveur renvoyait « five_hour: null » : sans ce repli l'icône restait grise).
+function Get-MainLimit($limits) {
+    $five = $limits | Where-Object Kind -eq 'session'
+    if ($five) { $five } else { $limits | Sort-Object Pct -Descending | Select-Object -First 1 }
+}
+
+# Logo : disque noir, anneau-jauge rouge = limite principale consommée (voir Get-MainLimit), losange central = niveau d'alerte
 # (blanc, orange à 50 %, rouge à 80 %, gris si inconnu). Dessiné en 32 px ; $size ne sert qu'à l'aperçu.
 function New-Logo($pct, $level, $size = 32) {
     $gdi = { param($b) [System.Drawing.SolidBrush]::new([System.Drawing.Color]::FromArgb($b.Color.R, $b.Color.G, $b.Color.B)) }
@@ -282,7 +340,8 @@ function Set-Panel($limits, $sessions) {
     $ui.TasksLabel.Text = "● [ TÂCHES · $(@($sessions | Where-Object Busy).Count) EN COURS ]"
     $ui.Plan.Text = $script:plan.ToUpper()
     $ui.PlanBadge.Visibility = if ($script:plan) { 'Visible' } else { 'Collapsed' }
-    $ui.Stamp.Text = 'MAJ ' + $script:lastFetch.ToString('HH:mm')
+    # Heure des derniers quotas réellement reçus (avec la date s'ils ne sont pas du jour).
+    $ui.Stamp.Text = if (-not $script:usageAt) { 'MAJ —' } else { 'MAJ ' + $script:usageAt.ToString($(if ($script:usageAt.Date -eq (Get-Date).Date) { 'HH:mm' } else { 'dd/MM HH:mm' })) }
 }
 
 if ($Check) {
@@ -303,7 +362,19 @@ if ($Check) {
     if (($new.Label -join '|') -ne 'SESSION 5 H|SEMAINE · TOUS MODÈLES|SEMAINE · FABLE' -or $new[2].Pct -ne 87) { throw "forme actuelle : $($new.Label -join '|')" }
     if ($new[0].Reset -notmatch '^RESET DANS 2 H \d\d$') { throw "reset : $($new[0].Reset)" }
 
-    $script:plan = 'max'; $script:lastFetch = Get-Date
+    $ms = { param($h) [DateTimeOffset]::Now.AddHours($h).ToUnixTimeMilliseconds() }
+    if ((Get-TokenProblem @{ accessToken = ''; expiresAt = 0 }) -notmatch '^connexion absente') { throw 'jeton vide non détecté' }
+    if ((Get-TokenProblem @{ accessToken = 'x'; expiresAt = (& $ms -1) }) -notmatch '^jeton expiré depuis') { throw 'jeton expiré non détecté' }
+    if (Get-TokenProblem @{ accessToken = 'x'; expiresAt = (& $ms 1) }) { throw 'jeton valide signalé à tort' }
+
+    if ((Get-MainLimit $new).Kind -ne 'session' -or (Get-MainLimit $new[1, 2]).Label -ne 'SEMAINE · FABLE' -or (Get-MainLimit @())) { throw 'limite principale' }
+    if ("$(Get-Wait429 0 0) $(Get-Wait429 300 0) $(Get-Wait429 1800 0) $(Get-Wait429 0 3600)" -ne '300 600 1800 3600') { throw 'attente après 429' }
+    $logFile = Join-Path $env:TEMP "claude-tray-check-$PID.log"; Write-Log 'essai'
+    if ((Get-Content $logFile) -notmatch '^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d essai$') { throw 'journal' }
+    Remove-Item $logFile
+
+    $script:plan = 'max'; $script:usageAt = Get-Date
+    $script:usageErr = Get-TokenProblem @{ accessToken = 'x'; expiresAt = (& $ms -1) }   # l'aperçu montre le cas « expiré »
     Set-Panel $new @(Get-Sessions)
     $win.Show(); $win.UpdateLayout(); $win.Dispatcher.Invoke([action] {}, 'ApplicationIdle')
     $bmp = [System.Windows.Media.Imaging.RenderTargetBitmap]::new([int]($win.ActualWidth * 2), [int]($win.ActualHeight * 2), 192, 192, [System.Windows.Media.PixelFormats]::Pbgra32)
@@ -325,23 +396,25 @@ if ($Check) {
 }
 
 $notify = [System.Windows.Forms.NotifyIcon]@{ Visible = $true; ContextMenuStrip = [System.Windows.Forms.ContextMenuStrip]::new() }
-$quit = { $notify.Visible = $false; $notify.Dispose(); [Environment]::Exit(0) }
+$quit = { Write-Log 'arrêt (Quitter)'; $notify.Visible = $false; $notify.Dispose(); [Environment]::Exit(0) }
 $notify.ContextMenuStrip.Items.Add('Quitter').add_Click($quit)
 $script:shown = ''
 
 function Show-State {
-    if (((Get-Date) - $script:lastFetch).TotalSeconds -ge $usageEvery) { Update-Usage }
+    if ((Get-Date) -ge $script:nextFetch) { Update-Usage }
     $limits = @(Get-Limits); $sessions = @(Get-Sessions)
     Set-Panel $limits $sessions
 
-    $five = $limits | Where-Object Kind -eq 'session'; $week = $limits | Where-Object Kind -eq 'weekly_all'
-    $tip = if ($five) { "Claude — 5 h : $($five.Pct) %" } else { "Claude — $($script:usageErr)" }
-    if ($week) { $tip += " · 7 j : $($week.Pct) %" }
-    $tip += " · $(@($sessions | Where-Object Busy).Count) en cours"
+    $five = $limits | Where-Object Kind -eq 'session'; $week = $limits | Where-Object Kind -eq 'weekly_all'; $main = Get-MainLimit $limits
+    $parts = @(
+        if ($five) { "5 h : $($five.Pct) %" }
+        if ($week) { "7 j : $($week.Pct) %" }
+        if ($main -and $main.Kind -notin 'session', 'weekly_all') { "$(($main.Label -split ' · ')[-1]) : $($main.Pct) %" })   # ex. « FABLE : 40 % »
+    $tip = "Claude — $(if ($parts) { $parts -join ' · ' } else { $script:usageErr }) · $(@($sessions | Where-Object Busy).Count) en cours"
     $notify.Text = $tip.Substring(0, [math]::Min(63, $tip.Length))   # limite de NotifyIcon.Text
 
-    $pct = if ($five) { $five.Pct } else { $null }
-    $level = if ($five) { $five.Brush } else { $win.Resources['Subtle'] }
+    $pct = if ($main) { $main.Pct } else { $null }
+    $level = if ($main) { $main.Brush } else { $win.Resources['Subtle'] }
     if ("$pct|$($level.Color)" -eq $script:shown) { return }   # rien de neuf : on ne redessine pas l'icône
     $script:shown = "$pct|$($level.Color)"
     $bmp = New-Logo $pct $level
@@ -361,11 +434,17 @@ $notify.add_MouseClick({ param($s, $e)
     # 300 ms : le clic sur l'icône retire d'abord le focus au panneau (donc le masque) ; sans ce délai il se rouvrirait aussitôt.
     if ($e.Button -eq 'Left' -and ((Get-Date) - $script:hiddenAt).TotalMilliseconds -gt 300) { Show-State; $win.Show(); [void]$win.Activate() }
 })
-$ui.Refresh.add_Click({ $script:lastFetch = [datetime]::MinValue; Show-State })
+$ui.Refresh.add_Click({ Write-Log 'actualisation manuelle'; $script:nextFetch = [datetime]::MinValue; Show-State })
 $ui.Quit.add_Click($quit)
 
 $timer = [System.Windows.Threading.DispatcherTimer]@{ Interval = [timespan]::FromSeconds(5) }   # sessions : lecture de fichiers locaux
-$timer.add_Tick({ try { Show-State } catch { $ui.Err.Text = "⚠ $_"; $ui.Err.Visibility = 'Visible' } })
+$timer.add_Tick({
+    try { Show-State } catch {
+        $ui.Err.Text = "⚠ $_"; $ui.Err.Visibility = 'Visible'
+        if ("$_" -ne $script:tickErr) { $script:tickErr = "$_"; Write-Log "erreur : $_ · $($_.ScriptStackTrace -replace '\s+', ' ')" }   # une ligne par erreur différente, pas une toutes les 5 s
+    }
+})
+Write-Log "démarrage : pid $PID, pwsh $($PSVersionTable.PSVersion), quotas toutes les $usageEvery s"
 Show-State; $timer.Start()
 $app = [System.Windows.Application]::new(); $app.ShutdownMode = 'OnExplicitShutdown'
 [void]$app.Run()

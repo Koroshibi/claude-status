@@ -1,2 +1,5 @@
 # Aperçus générés par : claude-tray.ps1 -Check apercu.png
 apercu*.png
+
+# Journal du programme
+*.log
