@@ -3,3 +3,6 @@ apercu*.png
 
 # Journal du programme
 *.log
+
+# Thème choisi (préférence locale)
+claude-tray.theme
